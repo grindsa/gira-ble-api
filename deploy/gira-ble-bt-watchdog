@@ -59,6 +59,19 @@ HCI_FAULT_PATTERNS = (
     re.compile(r"Unable to disable scanning:\s*-\d+", re.I),
     re.compile(r"Resetting usb device", re.I),
     re.compile(r"failed to resubmit", re.I),
+    # RTL8761BU firmware / init failures (seen with empty BlueZ MGMT tree).
+    re.compile(r"RTL:\s*download fw command failed", re.I),
+    re.compile(r"RTL:.*Read reg16 failed", re.I),
+    re.compile(r"RTL:\s*Failed to generate devcoredump", re.I),
+    re.compile(r"unexpected event(?:\s+for opcode|\s+0x)", re.I),
+    re.compile(r"Received unexpected HCI Event", re.I),
+    re.compile(r"stop background scanning failed:\s*-\d+", re.I),
+)
+
+# Power instability commonly wedges the USB Realtek stick on Pi 3.
+UNDERVOLTAGE_PATTERNS = (
+    re.compile(r"Undervoltage detected", re.I),
+    re.compile(r"Under-voltage detected", re.I),
 )
 
 
@@ -202,8 +215,7 @@ def list_hci_ifaces() -> list[str]:
     return sorted(p.name for p in sys_bt.iterdir() if p.name.startswith("hci"))
 
 
-def journal_hci_faults(lookback_min: int) -> list[str]:
-    """Return matching kernel log lines from the lookback window."""
+def _journal_kernel_lines(lookback_min: int) -> list[str]:
     since = f"{max(1, lookback_min)} minutes ago"
     try:
         proc = run(
@@ -217,11 +229,23 @@ def journal_hci_faults(lookback_min: int) -> list[str]:
         # No persistent journal still returns some current-boot lines usually;
         # treat empty/failure as no hits.
         LOG.debug("journalctl rc=%s stderr=%s", proc.returncode, proc.stderr.strip())
+        return []
+    return [ln.rstrip("\n") for ln in proc.stdout.splitlines()]
+
+
+def journal_matches(
+    lines: list[str], patterns: tuple[re.Pattern[str], ...]
+) -> list[str]:
     hits: list[str] = []
-    for line in proc.stdout.splitlines():
-        if any(pat.search(line) for pat in HCI_FAULT_PATTERNS):
+    for line in lines:
+        if any(pat.search(line) for pat in patterns):
             hits.append(line.strip())
     return hits
+
+
+def journal_hci_faults(lookback_min: int) -> list[str]:
+    """Return matching kernel HCI fault lines from the lookback window."""
+    return journal_matches(_journal_kernel_lines(lookback_min), HCI_FAULT_PATTERNS)
 
 
 def rate_limited(state: dict[str, Any], rate_limit_min: int) -> bool:
@@ -322,15 +346,36 @@ def send_whatsapp(wa: WhatsAppConfig, message: str, *, dry_run: bool) -> None:
         LOG.exception("WhatsApp notify failed")
 
 
-def build_message(reason: str, recovered: bool, detail: str = "") -> str:
+def build_message(
+    reason: str,
+    recovered: bool,
+    *,
+    detail: str = "",
+    hci_ifaces: list[str] | None = None,
+    undervoltage_hits: int = 0,
+) -> str:
     host = os.uname().nodename
     status = "OK" if recovered else "FAILED"
     parts = [
         f"gira-ble-bt-watchdog on {host}: recovery {status}",
         f"reason: {reason}",
     ]
+    if hci_ifaces is not None:
+        if hci_ifaces:
+            parts.append(f"kernel hci: {', '.join(hci_ifaces)}")
+        else:
+            parts.append("kernel hci: (none)")
+    if undervoltage_hits:
+        parts.append(f"undervoltage journal hits: {undervoltage_hits}")
     if detail:
         parts.append(detail[:300])
+    if not recovered and "orphaned-hci" in reason.split("+"):
+        parts.append(
+            "hint: BlueZ empty with kernel hci present — USB unbind/bind "
+            "or reboot usually required (soft bluetooth restart may fail)"
+        )
+    if undervoltage_hits and not recovered:
+        parts.append("hint: check Pi PSU / powered USB hub for the dongle")
     return "\n".join(parts)
 
 
@@ -373,27 +418,53 @@ def main(argv: list[str] | None = None) -> int:
     wa = cfg.whatsapp or WhatsAppConfig()
 
     powered = adapter_powered()
-    hci_hits = journal_hci_faults(cfg.journal_lookback_min)
+    hci_ifaces = list_hci_ifaces()
+    orphaned = bool(hci_ifaces) and not powered
+    klines = _journal_kernel_lines(cfg.journal_lookback_min)
+    hci_hits = journal_matches(klines, HCI_FAULT_PATTERNS)
+    uv_hits = journal_matches(klines, UNDERVOLTAGE_PATTERNS)
     LOG.info(
-        "check: powered=%s hci_faults=%d hard_reset=%s",
+        "check: powered=%s hci=%s orphaned=%s hci_faults=%d undervoltage=%d hard_reset=%s",
         powered,
+        ",".join(hci_ifaces) or "-",
+        orphaned,
         len(hci_hits),
+        len(uv_hits),
         args.hard_reset,
     )
     if hci_hits:
         for line in hci_hits[:5]:
             LOG.warning("HCI/journal: %s", line)
+    if uv_hits:
+        LOG.warning(
+            "undervoltage: %d hit(s) in last %d min (PSU/hub recommended)",
+            len(uv_hits),
+            cfg.journal_lookback_min,
+        )
+        for line in uv_hits[:3]:
+            LOG.warning("power/journal: %s", line)
 
     reasons: list[str] = []
     if args.hard_reset:
         reasons.append("hard-reset")
-    if not powered:
+    if orphaned:
+        reasons.append("orphaned-hci")
+    elif not powered:
         reasons.append("adapter-not-powered")
     if hci_hits:
         reasons.append("hci-fault")
+    # Undervoltage alone does not restart bluetooth (noisy / won't fix power),
+    # but annotate recovery notifies when present.
+    if uv_hits and reasons:
+        reasons.append("undervoltage")
 
     if not reasons:
-        LOG.info("healthy — nothing to do")
+        if uv_hits:
+            LOG.warning(
+                "adapter powered but undervoltage seen — no recovery; fix PSU"
+            )
+        else:
+            LOG.info("healthy — nothing to do")
         state["last_ok_ts"] = time.time()
         if not args.dry_run:
             save_state(args.state, state)
@@ -412,8 +483,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     recovered = recover(cfg=cfg, dry_run=args.dry_run, hard_reset=args.hard_reset)
-    detail = hci_hits[0] if hci_hits else ""
-    msg = build_message(reason, recovered, detail)
+    detail = hci_hits[0] if hci_hits else (uv_hits[0] if uv_hits else "")
+    msg = build_message(
+        reason,
+        recovered,
+        detail=detail,
+        hci_ifaces=hci_ifaces,
+        undervoltage_hits=len(uv_hits),
+    )
     LOG.warning(msg.replace("\n", " | "))
     send_whatsapp(wa, msg, dry_run=args.dry_run)
 

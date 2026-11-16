@@ -130,10 +130,14 @@ Confirm `Paired: yes` / `Bonded: yes`, then `sudo systemctl start gira-ble-api`.
 
 ## BLE watchdog (cron)
 
-Recovers a dead BlueZ adapter (powered-off, Realtek `RTL: hw err`, HCI
-`tx timeout` / `Resetting usb device`, etc.) and restarts `gira-ble-api`.
-Runs every 15 minutes from `/etc/cron.d`. Journal hits alone trigger recovery
-even when the adapter looks `Powered: yes` again after a USB reset.
+Recovers a dead BlueZ adapter (powered-off, Realtek `RTL: hw err` /
+`download fw command failed` / `Read reg16 failed`, HCI `tx timeout` /
+`Resetting usb device`, unexpected HCI events, etc.) and restarts
+`gira-ble-api`. Runs every 15 minutes from `/etc/cron.d`. Journal hits alone
+trigger recovery even when the adapter looks `Powered: yes` again after a USB
+reset. Detects **orphaned HCI** (kernel `hci0` present, BlueZ empty / no
+default controller) and annotates WhatsApp with undervoltage hits when the Pi
+PSU is weak (undervoltage alone does not restart bluetooth).
 
 ```bash
 sudo ln -sfn /usr/local/lib/gira-ble-api/deploy/gira-ble-bt-watchdog \
