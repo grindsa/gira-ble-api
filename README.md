@@ -67,8 +67,8 @@ for Bluetooth access for Terminal / your IDE. Allow it, or grant Bluetooth under
 
 Same flow as macOS, against the host BlueZ daemon (Debian, Ubuntu, Raspberry Pi
 OS, Fedora). A container that does not share the host D-Bus and adapter will
-not see devices — run this on the host. A systemd install under `/usr/local` is
-in [Raspberry Pi (follow-up)](#raspberry-pi-follow-up).
+not see devices — run this on the host. To keep it running at boot, see
+[Run as a service (Linux)](#run-as-a-service-linux).
 
 ```bash
 # Debian / Ubuntu / Raspberry Pi OS. Python 3.11+ required.
@@ -146,6 +146,73 @@ one process should drive discovery at a time.
 On Linux, the `ADDRESS` column is a classic MAC. On some macOS setups
 CoreBluetooth exposes a UUID-style identifier instead — paste whatever the
 scanner prints; the service normalizes colon-separated MACs when possible.
+
+## Run as a service (Linux)
+
+[`deploy/gira-ble-api.service`](deploy/gira-ble-api.service) runs the API as
+the system user `gira-ble`, after BlueZ is up. The unit expects this layout
+(a checkout somewhere else will not match `ExecStart`):
+
+```text
+/usr/local/lib/gira-ble-api/           # git checkout
+/usr/local/lib/gira-ble-api/.venv/     # pip install -e .
+/usr/local/etc/gira-ble-api/config.yaml
+/etc/systemd/system/gira-ble-api.service
+```
+
+Stop any foreground `gira-ble-api` first — one process should own the adapter.
+`python3` must be 3.11+ (see [Quick start (Linux)](#quick-start-linux)).
+
+```bash
+sudo mkdir -p /usr/local/lib /usr/local/etc/gira-ble-api
+sudo useradd --system --home /usr/local/lib/gira-ble-api --shell /usr/sbin/nologin gira-ble
+sudo usermod -aG bluetooth gira-ble
+
+# git checkout so gira-ble-api-update can fetch later
+sudo git clone https://github.com/grindsa/gira-ble-api.git /usr/local/lib/gira-ble-api
+sudo chown -R gira-ble:gira-ble /usr/local/lib/gira-ble-api /usr/local/etc/gira-ble-api
+sudo ln -sfn /usr/local/lib/gira-ble-api/deploy/gira-ble-api-update \
+  /usr/local/bin/gira-ble-api-update
+
+sudo -u gira-ble -H bash -lc '
+  cd /usr/local/lib/gira-ble-api
+  python3 -m venv .venv
+  .venv/bin/pip install -U pip setuptools wheel
+  .venv/bin/pip install -e .
+'
+
+# Scan on this host. macOS UUID identifiers do not work on BlueZ.
+sudo -u gira-ble /usr/local/lib/gira-ble-api/.venv/bin/gira-ble-api scan
+sudo cp /usr/local/lib/gira-ble-api/config.example.yaml /usr/local/etc/gira-ble-api/config.yaml
+sudoedit /usr/local/etc/gira-ble-api/config.yaml
+
+sudo cp /usr/local/lib/gira-ble-api/deploy/gira-ble-api.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now gira-ble-api
+```
+
+The `usermod` is for the scan above. The unit also sets
+`SupplementaryGroups=bluetooth`, so the service itself can use the adapter.
+
+Check it:
+
+```bash
+systemctl status gira-ble-api
+journalctl -u gira-ble-api -f
+curl -s http://127.0.0.1:8787/health
+```
+
+```bash
+sudo systemctl restart gira-ble-api
+sudo systemctl stop gira-ble-api
+```
+
+Stop the service before first-time pairing
+([`gira-ble-pair-agent`](#raspberry-pi--linux-recommended-gira-ble-pair-agent)).
+If you restrict the config file, use mode `640` and group `gira-ble` so the
+service user can read it. Bind to the LAN only behind a firewall or reverse
+proxy (`host: 0.0.0.0`). Updates and the BlueZ watchdog are in
+[`deploy/README.md`](deploy/README.md).
 
 ## Configuration
 
@@ -337,17 +404,6 @@ tests/        # protocol (+ API) unit tests — no hardware required
 pip install -e ".[dev]"
 pytest
 ```
-
-## Raspberry Pi (follow-up)
-
-Same code; Bleak uses BlueZ. Re-scan on the Pi for classic MACs (Mac UUIDs
-do not transfer). Ready-made unit + `/usr/local` layout:
-
-- [`deploy/gira-ble-api.service`](deploy/gira-ble-api.service)
-- [`deploy/README.md`](deploy/README.md)
-
-Bind to LAN only behind a firewall/reverse proxy if you leave the Pi exposed
-(`host: 0.0.0.0` in config).
 
 ## Security
 
