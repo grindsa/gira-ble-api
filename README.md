@@ -5,8 +5,8 @@ Standalone Python service that talks to **Gira System 3000** Bluetooth devices
 **5367xx** / e.g. **536727**) and exposes a small REST API.
 
 This is **not** a Home Assistant integration. It uses the host Bluetooth adapter
-via [Bleak](https://github.com/hbldh/bleak) (macOS CoreBluetooth now; Linux BlueZ
-on a Raspberry Pi later). Primary consumer: a separate Next.js dashboard.
+via [Bleak](https://github.com/hbldh/bleak) (CoreBluetooth on macOS, BlueZ on
+Linux). Primary consumer: a separate Next.js dashboard.
 
 ```
 Gira 539403 / 536727  ←BLE→  gira-ble-api (Bleak)  ←HTTP REST→  clients (curl / dashboard)
@@ -63,7 +63,60 @@ for Bluetooth access for Terminal / your IDE. Allow it, or grant Bluetooth under
 
 **Do not run this in Docker on Mac** — there is no BLE adapter passthrough.
 
-### Finding the MAC address (built-in scan)
+## Quick start (Linux)
+
+Same flow as macOS, against the host BlueZ daemon (Debian, Ubuntu, Raspberry Pi
+OS, Fedora). A container that does not share the host D-Bus and adapter will
+not see devices — run this on the host. A systemd install under `/usr/local` is
+in [Raspberry Pi (follow-up)](#raspberry-pi-follow-up).
+
+```bash
+# Debian / Ubuntu / Raspberry Pi OS. Python 3.11+ required.
+# Debian 12, Ubuntu 24.04, and Raspberry Pi OS Bookworm already ship it.
+# Ubuntu 22.04's python3 is 3.10 — install 3.12 first, then use python3.12 below:
+#   sudo add-apt-repository -y ppa:deadsnakes/ppa
+#   sudo apt install -y python3.12 python3.12-venv
+# Fedora: sudo dnf install -y python3 bluez
+sudo apt update
+sudo apt install -y python3 python3-venv python3-pip bluez
+sudo systemctl enable --now bluetooth
+
+# Adapter access. Log out and back in (or reboot) so the new group applies.
+sudo usermod -aG bluetooth "$USER"
+```
+
+Then, in a new login:
+
+```bash
+cd gira-ble-api
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -U pip setuptools wheel
+pip install -e ".[dev]"
+
+cp config.example.yaml config.yaml
+# Edit config.yaml — set real MAC address(es)
+
+gira-ble-api -c config.yaml
+# or: python -m gira_ble_api.main -c config.yaml
+```
+
+Open another terminal:
+
+```bash
+curl -s http://127.0.0.1:8787/health
+curl -s http://127.0.0.1:8787/thermostats | jq
+curl -s http://127.0.0.1:8787/covers | jq
+```
+
+**Bluetooth:** `bluetoothctl show` should report `Powered: yes`. If the adapter
+is soft-blocked, run `rfkill unblock bluetooth`. Passive temperature and cover
+ads need no pairing. Commands need a BlueZ bond — there is no system pairing
+popup; use [`gira-ble-pair-agent`](#raspberry-pi--linux-recommended-gira-ble-pair-agent).
+
+BlueZ prints a classic MAC (`AA:BB:CC:DD:EE:FF`). Paste that into `config.yaml`.
+
+## Finding the MAC address (built-in scan)
 
 You do **not** need a phone app. Use the host adapter:
 
@@ -90,9 +143,9 @@ While the API is running you can also call `GET /discover?seconds=10`
 (blocks until the window ends). Prefer the CLI when possible — on macOS only
 one process should drive discovery at a time.
 
-On some macOS setups CoreBluetooth exposes a UUID-style identifier instead of a
-classic MAC — paste whatever the scanner prints; the service normalizes
-colon-separated MACs when possible.
+On Linux, the `ADDRESS` column is a classic MAC. On some macOS setups
+CoreBluetooth exposes a UUID-style identifier instead — paste whatever the
+scanner prints; the service normalizes colon-separated MACs when possible.
 
 ## Configuration
 
